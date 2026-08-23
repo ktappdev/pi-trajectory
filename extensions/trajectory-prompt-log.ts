@@ -4,11 +4,14 @@
  * - Logs hash-gated system-prompt snapshots to session JSONL via
  *   `before_agent_start`, so Trajectory can show prompt anatomy.
  * - Registers `/trajectory` slash command: opens the browser to the
- *   current session's trajectory page. Requires the replay server to
- *   be running separately (`pnpm dev` or `pnpm start` from the repo).
+ *   current session's trajectory page, starting the replay server from
+ *   the repo when needed.
  */
 import { createHash } from 'node:crypto'
+import { readFileSync, statSync } from 'node:fs'
 import { spawn } from 'node:child_process'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { request } from 'node:http'
 import type { BuildSystemPromptOptions, ExtensionAPI } from '@earendil-works/pi-coding-agent'
 
@@ -78,16 +81,26 @@ export default function trajectoryExtension(pi: ExtensionAPI): void {
 
       ctx.ui.setStatus('trajectory', 'Checking Trajectory server…')
       try {
-        if (!(await isHealthy())) {
-          ctx.ui.notify(
-            `Trajectory server not running on ${BASE}. Start it from the repo: pnpm dev`,
-            'error',
-          )
-          return
+        const wasStarted = !(await isHealthy())
+        if (wasStarted) {
+          const root = repoRoot()
+          if (root === undefined) {
+            ctx.ui.notify(
+              `Trajectory server not running on ${BASE}. Start it from the repo: pnpm dev`,
+              'error',
+            )
+            return
+          }
+          startServer(root)
+          ctx.ui.setStatus('trajectory', 'Starting Trajectory server…')
+          if (!(await waitForHealthy())) {
+            ctx.ui.notify('Starting server… try /trajectory again in a few seconds', 'info')
+            return
+          }
         }
         const url = `${BASE}/s/${encodeURIComponent(sessionId)}`
         openBrowser(url)
-        ctx.ui.notify(`Trajectory opened: ${url}`, 'info')
+        ctx.ui.notify(wasStarted ? 'Trajectory started' : `Trajectory opened: ${url}`, 'info')
       } catch (error) {
         ctx.ui.notify(`Trajectory failed: ${error instanceof Error ? error.message : 'unknown error'}`, 'error')
       } finally {
@@ -101,9 +114,9 @@ export default function trajectoryExtension(pi: ExtensionAPI): void {
 // Server health check
 // ---------------------------------------------------------------------------
 
-function isHealthy(): Promise<boolean> {
+function isHealthy(timeout = 1500): Promise<boolean> {
   return new Promise((resolve) => {
-    const req = request(`${BASE}/api/health`, { method: 'GET', timeout: 1500 }, (res) => {
+    const req = request(`${BASE}/api/health`, { method: 'GET', timeout }, (res) => {
       resolve(res.statusCode === 200)
       res.resume()
     })
@@ -111,6 +124,42 @@ function isHealthy(): Promise<boolean> {
     req.on('timeout', () => { req.destroy(); resolve(false) })
     req.end()
   })
+}
+
+async function waitForHealthy(): Promise<boolean> {
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const startedAt = Date.now()
+    if (await isHealthy(500)) return true
+    if (attempt < 11) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.max(0, 500 - (Date.now() - startedAt))),
+      )
+    }
+  }
+  return false
+}
+
+function repoRoot(): string | undefined {
+  let candidate = resolve(dirname(fileURLToPath(import.meta.url)))
+  while (true) {
+    try {
+      const packageJson = JSON.parse(readFileSync(join(candidate, 'package.json'), 'utf8')) as {
+        name?: unknown
+      }
+      if (packageJson.name === 'pi-trajectory' && statSync(join(candidate, 'server')).isDirectory()) {
+        return candidate
+      }
+    } catch {
+      // Keep walking when candidate is not a repository root.
+    }
+    const parent = dirname(candidate)
+    if (parent === candidate) return undefined
+    candidate = parent
+  }
+}
+
+function startServer(root: string): void {
+  spawn('pnpm', ['dev'], { stdio: 'ignore', detached: true, cwd: root }).unref()
 }
 
 // ---------------------------------------------------------------------------
